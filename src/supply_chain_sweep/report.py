@@ -53,11 +53,18 @@ def print_summary(result: ScanResult, stream: TextIO = sys.stdout, verbose: bool
         if f.rule == "pth-exec":
             for ln in f.details.get("lines", [])[:3]:
                 w(f"    code:   {ln[:120]}\n")
+        for cmd in f.details.get("commands", [])[:3]:
+            w(f"    code:   {cmd['where']}: {cmd['command'][:120]}\n")
+            for rel, signals in sorted(cmd.get("scripts", {}).items()):
+                w(f"    script: {rel} ({', '.join(signals)})\n")
         w(f"    action: {f.action}\n\n")
 
     info = [f for f in result.findings if f.severity is Severity.INFO]
     if info and not verbose:
-        w(f"{len(info)} package(s) with ordinary known vulnerabilities (info); use --verbose or --json to list them.\n\n")
+        vulns = sum(1 for f in info if f.rule == "vulnerable-package")
+        parts = ([f"{vulns} package(s) with ordinary known vulnerabilities"] if vulns else []) + (
+            [f"{len(info) - vulns} project(s) with npm install scripts"] if len(info) > vulns else [])
+        w(f"{' and '.join(parts)} (info); use --verbose or --json to list them.\n\n")
 
     if result.diff and result.diff.previous_scan is not None:
         df = result.diff
@@ -152,6 +159,8 @@ _RULES = {
     "ioc-persistence": "Persistence path or dropped file from an IOC profile",
     "ioc-domain": "Log entry mentions an IOC domain",
     "pth-exec": ".pth file executes code at interpreter start",
+    "agent-config-exec": "AI agent config runs a download-and-execute style command",
+    "npm-install-hook": "npm install script",
     "vulnerable-package": "Package version with known vulnerabilities",
     "network-threat": "Process contacted a threat-listed domain or IP",
     "network-cloud-metadata": "Process queried the cloud metadata endpoint",

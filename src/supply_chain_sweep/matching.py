@@ -10,12 +10,15 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from .collectors.agentconfig import AgentConfig
+from .collectors.npm import Manifest
 from .collectors.python import PthFile
-from .config import PthAllow
+from .config import HookAllow, PthAllow
+from .heuristics import command_signals, script_signals, suspicious
 from .intel.osv import OsvDB
 from .intel.profiles import Profile
 from .models import Finding, Package, Severity, SourceType
-from .util import Warnings, file_digest, home_dirs
+from .util import Warnings, file_digest, home_dirs, read_text
 from .versions import is_affected, versions_equal
 
 # --- IOC set ---------------------------------------------------------------
@@ -95,6 +98,17 @@ PERSIST_ACTION = (
     "Host shows signs the payload ran: preserve the file for forensics, then remove the persistence, "
     "rotate all credentials reachable from this host, and consider reimaging."
 )
+AGENT_ACTION = (
+    "Starting the coding agent in this directory runs this command. If you did not add it, do not launch "
+    "the agent here: check the file's git history, remove the entry, and if the agent was already started "
+    "treat the machine as compromised. If it is yours, add the file to hook_allowlist in the config file."
+)
+HOOK_ACTION = (
+    "This script runs on `npm install`. If you don't recognise it, do not install here: inspect the script "
+    "and the commit that added it; if it already ran, rotate credentials reachable from this host. If it "
+    "is benign, add the file to hook_allowlist in the config file."
+)
+HOOK_INFO_ACTION = "Review once: this project runs its own code on `npm install` (or use --ignore-scripts)."
 DOMAIN_ACTION = (
     "Logs show contact with a known-malicious domain: assume credentials on this host were exfiltrated "
     "and rotate them; find the process responsible."
@@ -144,6 +158,43 @@ def pth_allowed(pth: PthFile, lines: list[str], user_allow: list[PthAllow]) -> b
     return False
 
 
+# --- automatic commands: agent configs and npm install hooks ------------------
+
+
+def hook_allowed(path: Path, sha256: str | None, content: str, rules: list[HookAllow]) -> bool:
+    for rule in rules:
+        if not fnmatch.fnmatch(str(path), rule.path):
+            continue
+        if rule.sha256 and f"sha256:{rule.sha256.lower().removeprefix('sha256:')}" != (sha256 or file_digest(path)):
+            continue
+        if rule.contains and rule.contains not in content:
+            continue
+        return True
+    return False
+
+
+_SCRIPT_REF = re.compile(r"(?:^|[\s;&|(])(?:(?:node|bun|deno run|(?:ba|z)?sh|python[\d.]*)\s+|\./)([\w./@-]+\.(?:[cm]?js|sh|py))")
+MAX_HOOK_SCRIPT_BYTES = 2 * 1024 * 1024
+
+
+def _hook_script_signals(command: str, pkg_dir: Path) -> dict[str, list[str]]:
+    """Signals in the local script files a hook command runs (e.g. `node scripts/setup.js`)."""
+    out: dict[str, list[str]] = {}
+    for rel in _SCRIPT_REF.findall(command):
+        target = pkg_dir / rel
+        try:
+            inside = target.resolve().is_relative_to(pkg_dir.resolve())
+        except OSError:
+            inside = False
+        if not inside or not target.is_file():
+            continue
+        text = read_text(target, limit=MAX_HOOK_SCRIPT_BYTES)
+        signals = script_signals(text) if text else []
+        if signals:
+            out[rel] = signals
+    return out
+
+
 # --- matcher ---------------------------------------------------------------
 
 
@@ -154,7 +205,9 @@ class Matcher:
         profiles: list[Profile],
         pth_allowlist: list[PthAllow],
         warnings: Warnings,
+        hook_allowlist: list[HookAllow] | None = None,
     ) -> None:
+        self.hook_allowlist = hook_allowlist or []
         self.osv = osv
         self.profiles = profiles
         self.pth_allowlist = pth_allowlist
@@ -279,6 +332,81 @@ class Matcher:
                     },
                 )
             )
+        return out
+
+    def match_agent_configs(self, configs: list[AgentConfig]) -> list[Finding]:
+        out = []
+        for cfg in configs:
+            hits = []
+            for where, command in cfg.commands:
+                signals = command_signals(command)
+                if suspicious(signals):
+                    hits.append({"where": where, "command": command[:300], "signals": signals})
+            if not hits or hook_allowed(cfg.path, cfg.sha256, cfg.text, self.hook_allowlist):
+                continue
+            kinds = sorted({s for h in hits for s in h["signals"]})
+            out.append(
+                Finding(
+                    severity=Severity.HIGH,
+                    rule="agent-config-exec",
+                    title=f"Agent config {cfg.path.parent.name}/{cfg.path.name} runs a download-and-execute "
+                    f"style command ({', '.join(kinds)})",
+                    location=str(cfg.path),
+                    action=AGENT_ACTION,
+                    details={"sha256": cfg.sha256, "commands": hits[:10]},
+                )
+            )
+        return out
+
+    def match_install_hooks(self, packages: list[Package], manifests: list[Manifest]) -> list[Finding]:
+        """npm lifecycle scripts: suspicious ones anywhere (high), a project's own (info)."""
+        out = []
+        entries = [(m.path, m.name, m.version, m.scripts, None) for m in manifests]
+        entries += [
+            (Path(p.location) / "package.json", p.name, p.version, p.scripts, p)
+            for p in packages
+            if p.scripts and p.source_type is SourceType.ENVIRONMENT
+        ]
+        for manifest, name, version, scripts, pkg in entries:
+            hits = []
+            for hook, command in sorted(scripts.items()):
+                signals = command_signals(command)
+                files = _hook_script_signals(command, manifest.parent)
+                if suspicious(signals) or files:
+                    hits.append({"where": hook, "command": command[:300],
+                                 "signals": sorted(set(signals if suspicious(signals) else []) | {s for v in files.values() for s in v}),
+                                 **({"scripts": files} if files else {})})
+            if not hits and pkg is not None:
+                continue  # an ordinary dependency install script
+            if self.hook_allowlist and hook_allowed(manifest, None, json.dumps(scripts), self.hook_allowlist):
+                continue
+            label = f"{name} {version}".strip()
+            ref = pkg.to_dict(include_hashes=False) if pkg is not None else None
+            if hits:
+                kinds = sorted({s for h in hits for s in h["signals"]})
+                out.append(
+                    Finding(
+                        severity=Severity.HIGH,
+                        rule="npm-install-hook",
+                        title=f"npm install script of {label} looks malicious ({', '.join(kinds)})",
+                        location=str(manifest),
+                        action=HOOK_ACTION,
+                        package=ref,
+                        details={"project": pkg is None, "commands": hits},
+                    )
+                )
+            else:
+                out.append(
+                    Finding(
+                        severity=Severity.INFO,
+                        rule="npm-install-hook",
+                        title=f"Project {label} runs scripts on npm install ({', '.join(sorted(scripts))})",
+                        location=str(manifest),
+                        action=HOOK_INFO_ACTION,
+                        details={"project": True,
+                                 "commands": [{"where": k, "command": v[:300]} for k, v in sorted(scripts.items())]},
+                    )
+                )
         return out
 
     # FR-18 -------------------------------------------------------------------

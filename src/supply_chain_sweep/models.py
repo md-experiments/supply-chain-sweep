@@ -47,6 +47,8 @@ class Package:
     # File paths belonging to the package, relative to its install root. Used for
     # IOC file-name checks; not persisted.
     files: list[str] = field(default_factory=list, repr=False)
+    # npm lifecycle scripts that run at install (name -> command). Not persisted.
+    scripts: dict[str, str] = field(default_factory=dict, repr=False)
     extra: dict[str, str] = field(default_factory=dict)
 
     @property

@@ -10,11 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .collectors import Context
+from .collectors.agentconfig import AgentConfig, scan_agent_config
 from .collectors.caches import scan_npm_cache, scan_pip_cache, scan_uv_cache
 from .collectors.conda import scan_conda_env, scan_conda_pkgs
 from .collectors.docker import scan_images
 from .collectors.lockfiles import scan_lockfile
-from .collectors.npm import scan_node_modules
+from .collectors.npm import Manifest, scan_manifest, scan_node_modules
 from .collectors.python import PthFile, scan_site_dir
 from .config import Config
 from .discovery import Discovery, discover
@@ -88,6 +89,8 @@ def run_scan(cfg: Config, options: ScanOptions, log: Callable[[str], None] = lam
     packages: list[Package] = []
     pth_files: list[PthFile] = []
     site_entries: list[tuple[Path, Path]] = []
+    manifests: list[Manifest] = []
+    agent_configs: list[AgentConfig] = []
     jobs: list[Callable[[], object]] = []
     for site in found.site_dirs:
         jobs.append(lambda s=site: ("site", s, scan_site_dir(s.path, s.env, ctx)))
@@ -106,6 +109,13 @@ def run_scan(cfg: Config, options: ScanOptions, log: Callable[[str], None] = lam
     if cfg.lockfiles:
         for lf in found.lockfiles:
             jobs.append(lambda f=lf: ("pkgs", None, scan_lockfile(f, ctx)))
+
+    if cfg.install_hooks:
+        for mf in found.manifests:
+            jobs.append(lambda f=mf: ("manifest", None, scan_manifest(f, ctx)))
+    if cfg.agent_configs:
+        for ac in found.agent_configs:
+            jobs.append(lambda f=ac: ("agent", None, scan_agent_config(f, ctx)))
 
     image_count = 0
     if options.images and cfg.docker and not restrict:
@@ -134,6 +144,10 @@ def run_scan(cfg: Config, options: ScanOptions, log: Callable[[str], None] = lam
                 packages += result.packages
                 pth_files += result.pth_files
                 site_entries += [(e, meta.env) for e in result.entries]
+            elif kind == "manifest":
+                manifests += [result] if result else []
+            elif kind == "agent":
+                agent_configs += [result] if result else []
             elif kind == "images":
                 image_count = meta
                 packages += result
@@ -164,11 +178,14 @@ def run_scan(cfg: Config, options: ScanOptions, log: Callable[[str], None] = lam
         osv_for_match = osv
 
     log(f"matching {len(packages)} packages ...")
-    matcher = Matcher(osv_for_match, profiles, cfg.pth_allowlist, warnings)
+    matcher = Matcher(osv_for_match, profiles, cfg.pth_allowlist, warnings, cfg.hook_allowlist)
     findings = matcher.match_packages(packages)
     findings += matcher.match_hashes(packages, pth_files)
     if not options.profile:
         findings += matcher.match_pth(pth_files)
+        findings += matcher.match_agent_configs(agent_configs)
+        if cfg.install_hooks:
+            findings += matcher.match_install_hooks(packages, manifests)
     findings += matcher.match_files(packages, site_entries)
     if not restrict:
         findings += matcher.match_persistence()

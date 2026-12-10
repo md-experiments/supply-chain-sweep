@@ -11,9 +11,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .collectors.agentconfig import is_agent_config
 from .util import Warnings, home_dirs, is_dir, read_text, safe_scandir
 
-LOCKFILE_NAMES = {"uv.lock", "poetry.lock", "package-lock.json"}
+LOCKFILE_NAMES = {"uv.lock", "poetry.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
 _REQUIREMENTS = re.compile(r"^requirements.*\.txt$|^.*requirements\.txt$", re.IGNORECASE)
 
 # Directory names never worth descending into.
@@ -36,6 +37,8 @@ class Discovery:
     conda_pkg_dirs: list[Path] = field(default_factory=list)
     node_modules: list[Path] = field(default_factory=list)
     lockfiles: list[Path] = field(default_factory=list)
+    manifests: list[Path] = field(default_factory=list)  # package.json outside node_modules
+    agent_configs: list[Path] = field(default_factory=list)
     pip_caches: list[Path] = field(default_factory=list)
     uv_caches: list[Path] = field(default_factory=list)
     npm_caches: list[Path] = field(default_factory=list)
@@ -79,10 +82,17 @@ class Walker:
         if not root.exists():
             return
         if not root.is_dir():
-            if is_lockfile(root.name):
-                self.found.lockfiles.append(root)
+            self._file(root.parent.name, root.name, root)
             return
         self._visit(root, None, "", 0)
+
+    def _file(self, parent: str, name: str, path: Path) -> None:
+        if is_lockfile(name):
+            self.found.lockfiles.append(path)
+        elif name == "package.json":
+            self.found.manifests.append(path)
+        elif is_agent_config(parent, name):
+            self.found.agent_configs.append(path)
 
     def _visit(self, path: Path, env: Path | None, env_kind: str, depth: int) -> None:
         if depth > self.max_depth or str(path) in SKIP_ABS or path in self.cache_dirs:
@@ -115,8 +125,8 @@ class Walker:
         for entry in entries:
             name = entry.name
             if not is_dir(entry):
-                if is_lockfile(name) and entry.is_file():
-                    self.found.lockfiles.append(Path(entry.path))
+                if entry.is_file():
+                    self._file(path.name, name, Path(entry.path))
                 continue
             child = Path(entry.path)
             if name in SKIP_NAMES:
@@ -229,4 +239,6 @@ def discover(
     found.conda_envs = sorted(set(found.conda_envs))
     found.node_modules = sorted(set(found.node_modules))
     found.lockfiles = sorted(set(found.lockfiles))
+    found.manifests = sorted(set(found.manifests))
+    found.agent_configs = sorted(set(found.agent_configs))
     return found

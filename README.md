@@ -47,7 +47,9 @@ Exit codes: `0` no critical findings, `1` at least one critical finding, `2` err
 | Conda | `conda-meta/*.json` in every env, `pkgs/` caches, `~/.conda/environments.txt`, `.condarc` |
 | Caches | pip (`wheels/`, `http-v2/`), uv (`archive-v*`), npm `_cacache`, conda `pkgs/` |
 | npm | every `node_modules` tree, nested and pnpm layouts, `.package-lock.json` integrity |
-| Lockfiles | `requirements*.txt`, `uv.lock`, `poetry.lock`, `package-lock.json` |
+| Lockfiles | `requirements*.txt`, `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml` (v5 to v9), `yarn.lock` (classic and Berry) |
+| npm install scripts | `preinstall` / `install` / `postinstall` of every installed package, plus `prepare` in each project's own `package.json`, and the local script files they run |
+| AI agent configs | `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, `.cursor/hooks.json`: hooks, helper commands and MCP server commands |
 | Docker | all local images (`docker image ls --all`), inspected with a Syft SBOM, never run |
 
 Default roots are your home directory plus `/opt`, `/usr/lib`, `/usr/lib64`, `/usr/local`
@@ -64,7 +66,15 @@ When run as root it also covers every home under `/home` and `/Users`.
 | critical | `ioc-persistence` | a persistence path or dropped file exists (e.g. `~/.config/sysmon/sysmon.py`) |
 | critical | `ioc-domain` | a supplied log mentions an IOC domain |
 | high | `pth-exec` | a `.pth` file in site-packages runs code at interpreter start and is not allowlisted |
+| high | `agent-config-exec` | an agent hook, helper or MCP server command downloads and runs code, decodes and runs it, or opens a reverse shell (e.g. `curl ... \| bash` in a `SessionStart` hook) |
+| high | `npm-install-hook` | an npm install script, or the script file it runs, does the same, dumps the environment, or is obfuscated |
+| info | `npm-install-hook` | a project's own `package.json` runs scripts on `npm install` (inventory; nothing suspicious matched) |
 | info | `vulnerable-package` | ordinary known vulnerabilities (aliases collapsed) |
+
+The two hook rules are heuristics, like `pth-exec`: they read the command text and never
+run it. A plain download (a webhook ping) or a plain `npx` MCP server is not flagged; a
+command that downloads and then runs something is, even when it is yours. Accept a
+reviewed file with `[[hook_allowlist]]`.
 
 Each finding has its location and a recommended action. Critical findings that were not
 in the previous scan of the same scope trigger `--alert-cmd` (findings as JSON on stdin)
@@ -85,6 +95,8 @@ docker = true
 caches = true
 lockfiles = true
 hash_archives = true               # sha256 of cached wheels/tarballs (cached between runs)
+agent_configs = true               # audit AI agent hooks and MCP server commands
+install_hooks = true               # audit npm install scripts
 
 [intel]
 feeds = ["PyPI", "npm"]
@@ -93,6 +105,11 @@ feeds = ["PyPI", "npm"]
 name = "my-company-hook.pth"       # fnmatch pattern
 sha256 = "..."                     # optional: pin the exact content
 contains = "import corp_bootstrap" # optional
+
+[[hook_allowlist]]                 # a reviewed agent config or package.json
+path = "~/work/app/.claude/settings.json"   # fnmatch pattern against the full path
+sha256 = "..."                     # optional: pin the content, so any edit is flagged again
+contains = "setup-dev.sh"          # optional
 
 [alert]
 command = "/usr/local/bin/page-oncall"
@@ -134,6 +151,8 @@ domains) are used automatically.
 | FR-4, NFR-2 | `collectors/docker.py` (Syft SBOM, images never run) |
 | FR-5 | `collectors/npm.py`, npm cache in `collectors/caches.py` |
 | FR-6 | `collectors/lockfiles.py` |
+| (post-v1) agent config audit | `collectors/agentconfig.py`, `heuristics.py`, `Matcher.match_agent_configs` |
+| (post-v1) npm install scripts | `collectors/npm.py`, `heuristics.py`, `Matcher.match_install_hooks` |
 | FR-7 | `--root`, `--only-roots`, `--exclude`, `config.toml` |
 | FR-8, FR-9, FR-10 | `models.Package`, `state.py` (SQLite inventory, diff vs previous scan) |
 | FR-11, FR-12, FR-13, NFR-4, NFR-5 | `intel/osv.py`: local mirror of OSV exports, incremental refresh on each online run, `sweep update` on demand, offline scans |
