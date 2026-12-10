@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -177,22 +178,59 @@ _SCRIPT_REF = re.compile(r"(?:^|[\s;&|(])(?:(?:node|bun|deno run|(?:ba|z)?sh|pyt
 MAX_HOOK_SCRIPT_BYTES = 2 * 1024 * 1024
 
 
-def _hook_script_signals(command: str, pkg_dir: Path) -> dict[str, list[str]]:
-    """Signals in the local script files a hook command runs (e.g. `node scripts/setup.js`)."""
-    out: dict[str, list[str]] = {}
+def _hook_scripts(command: str, pkg_dir: Path) -> list[tuple[str, Path]]:
+    """Local script files a hook command runs (e.g. `node scripts/setup.js`), inside the package only."""
+    out = []
     for rel in _SCRIPT_REF.findall(command):
         target = pkg_dir / rel
         try:
             inside = target.resolve().is_relative_to(pkg_dir.resolve())
         except OSError:
             inside = False
-        if not inside or not target.is_file():
-            continue
+        if inside and target.is_file():
+            out.append((rel, target))
+    return out
+
+
+def _hook_script_signals(command: str, pkg_dir: Path) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for rel, target in _hook_scripts(command, pkg_dir):
         text = read_text(target, limit=MAX_HOOK_SCRIPT_BYTES)
         signals = script_signals(text) if text else []
         if signals:
             out[rel] = signals
     return out
+
+
+@dataclass
+class TrackedFile:
+    """A file whose automatic commands are remembered between scans."""
+
+    path: Path
+    kind: str  # "agent config" or "package.json"
+    content: str = field(repr=False)
+    sha256: str | None = None
+    commands: list[tuple[str, str, str]] = field(default_factory=list)  # (label, command, digest)
+
+
+def _digest(*parts: str) -> str:
+    return hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest()
+
+
+def tracked_files(configs: list[AgentConfig], manifests: list[Manifest]) -> list[TrackedFile]:
+    out = []
+    for cfg in configs:
+        # List positions are dropped so that inserting one hook does not make its neighbours look new.
+        cmds = [(w, c, _digest(re.sub(r"\[\d+\]", "[]", w), c)) for w, c in cfg.commands]
+        out.append(TrackedFile(cfg.path, "agent config", cfg.text, cfg.sha256, cmds))
+    for m in manifests:
+        cmds = []
+        for hook, command in sorted(m.scripts.items()):
+            # The script file a hook runs is part of the hook: editing it changes what install does.
+            scripts = [f"{rel}={file_digest(target)}" for rel, target in _hook_scripts(command, m.path.parent)]
+            cmds.append((hook, command, _digest(hook, command, *scripts)))
+        out.append(TrackedFile(m.path, "package.json", json.dumps(m.scripts), None, cmds))
+    return sorted(out, key=lambda t: str(t.path))
 
 
 # --- matcher ---------------------------------------------------------------
@@ -376,8 +414,8 @@ class Matcher:
                     hits.append({"where": hook, "command": command[:300],
                                  "signals": sorted(set(signals if suspicious(signals) else []) | {s for v in files.values() for s in v}),
                                  **({"scripts": files} if files else {})})
-            if not hits and pkg is not None:
-                continue  # an ordinary dependency install script
+            if not hits and (pkg is not None or not scripts):
+                continue  # an ordinary dependency install script, or a project without any
             if self.hook_allowlist and hook_allowed(manifest, None, json.dumps(scripts), self.hook_allowlist):
                 continue
             label = f"{name} {version}".strip()
@@ -407,6 +445,42 @@ class Matcher:
                                  "commands": [{"where": k, "command": v[:300]} for k, v in sorted(scripts.items())]},
                     )
                 )
+        return out
+
+    def match_hook_changes(self, tracked: list[TrackedFile], prev_scan: int,
+                           previous: dict[str, set[str]]) -> list[Finding]:
+        """Automatic commands added or edited since the previous scan, whatever they contain."""
+        out = []
+        for tf in tracked:
+            known = previous.get(str(tf.path))
+            fresh = [(label, cmd) for label, cmd, digest in tf.commands if digest not in (known or ())]
+            if not fresh or hook_allowed(tf.path, tf.sha256, tf.content, self.hook_allowlist):
+                continue
+            new_file = known is None
+            what = "install script" if tf.kind == "package.json" else "command"
+            where = f"{tf.path.parent.name}/{tf.path.name}"
+            if new_file:
+                title = f"New {tf.kind} {where} with {len(fresh)} automatic {what}(s) (not in scan #{prev_scan})"
+                action = ("First time this file is seen (a new clone or new project): read the commands before "
+                          "running the agent or `npm install` here.")
+            else:
+                title = f"{len(fresh)} {what}(s) added or changed in {tf.kind} {where} since scan #{prev_scan}"
+                action = (
+                    "This file existed at the previous scan and now runs something new. If you did not make the "
+                    "change, find the commit that did (`git log -p` on this file) before starting the agent or "
+                    "installing here; a planted hook is how stolen developer accounts spread. It is reported once."
+                )
+            out.append(
+                Finding(
+                    severity=Severity.INFO if new_file else Severity.HIGH,
+                    rule="hook-changed",
+                    title=title,
+                    location=str(tf.path),
+                    action=action,
+                    details={"previous_scan": prev_scan, "new_file": new_file,
+                             "commands": [{"where": w, "command": c[:300]} for w, c in fresh[:10]]},
+                )
+            )
         return out
 
     # FR-18 -------------------------------------------------------------------

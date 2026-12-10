@@ -146,6 +146,17 @@ def cmd_profiles(args) -> int:
     return EXIT_CLEAN
 
 
+def cmd_checks(args) -> int:
+    from .checks import CHECKS, CLEAN_MEANS, NOT_COVERED, describe
+
+    if args.json:
+        print(json.dumps({"clean_means": CLEAN_MEANS, "checks": [vars(c) for c in CHECKS],
+                          "not_covered": list(NOT_COVERED)}, indent=2))
+    else:
+        sys.stdout.write(describe())
+    return EXIT_CLEAN
+
+
 def cmd_history(args) -> int:
     cfg = _config(args)
     state = State(cfg.data_dir)
@@ -231,6 +242,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--profile-file", action="append", metavar="FILE")
     pr.set_defaults(func=cmd_profiles)
 
+    ck = sub.add_parser("checks", help="explain what each check does and what it cannot see")
+    ck.add_argument("--json", action="store_true")
+    ck.set_defaults(func=cmd_checks)
+
     h = sub.add_parser("history", help="list previous scans")
     h.add_argument("--limit", type=int, default=10)
     h.set_defaults(func=cmd_history)
@@ -253,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     # `sweep [--config F] [scan options]` defaults to the scan command.
     i = 2 if argv[:1] == ["--config"] else 0
-    if argv[i:i + 1] not in (["scan"], ["update"], ["profiles"], ["history"], ["schedule"], ["monitor"], ["report"],
+    if argv[i:i + 1] not in (["scan"], ["update"], ["profiles"], ["history"], ["checks"], ["schedule"], ["monitor"], ["report"],
                           ["-h"], ["--help"], ["--version"]):
         argv.insert(i, "scan")
     args = parser.parse_args(argv)

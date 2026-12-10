@@ -73,6 +73,4 @@ def scan_agent_config(path: Path, ctx: Context) -> AgentConfig | None:
         return None
     commands: list[tuple[str, str]] = []
     _commands(data, "", commands)
-    if not commands:
-        return None
     return AgentConfig(path, file_digest(path) or "", text, commands)

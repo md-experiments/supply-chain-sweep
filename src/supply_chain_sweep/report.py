@@ -8,6 +8,7 @@ import sys
 from typing import TextIO
 
 from . import __version__
+from .checks import BY_RULE, CLEAN_MEANS
 from .models import Finding, Severity
 from .scanner import ScanResult
 
@@ -43,6 +44,16 @@ def print_summary(result: ScanResult, stream: TextIO = sys.stdout, verbose: bool
           f"({result.intel['stats'].get('malicious', 0)} malicious) - {synced}\n")
     w(f"Profiles: {', '.join(p.id for p in result.profiles) or 'none'}\n\n")
 
+    cov = result.coverage
+    if cov:
+        w("Checks in this scan (`sweep checks` explains each one and its limits):\n")
+        for c in cov["checks"]:
+            w(f"    {c['status']:<8} {c['title']}" + (f" - {c['note']}" if c["note"] else "") + "\n")
+        for s in cov["sources"]:
+            if s["status"] != "ran":
+                w(f"    {s['status']:<8} {s['source']} - {s['note']}\n")
+        w("\n")
+
     shown = [f for f in result.findings if verbose or f.severity is not Severity.INFO]
     for f in shown:
         w(f"[{tag(f.severity)}] {f.title}\n")
@@ -61,10 +72,11 @@ def print_summary(result: ScanResult, stream: TextIO = sys.stdout, verbose: bool
 
     info = [f for f in result.findings if f.severity is Severity.INFO]
     if info and not verbose:
-        vulns = sum(1 for f in info if f.rule == "vulnerable-package")
-        parts = ([f"{vulns} package(s) with ordinary known vulnerabilities"] if vulns else []) + (
-            [f"{len(info) - vulns} project(s) with npm install scripts"] if len(info) > vulns else [])
-        w(f"{' and '.join(parts)} (info); use --verbose or --json to list them.\n\n")
+        labels = {"vulnerable-package": "package(s) with ordinary known vulnerabilities",
+                  "npm-install-hook": "project(s) with npm install scripts",
+                  "hook-changed": "new file(s) with automatic commands"}
+        parts = [f"{n} {labels[r]}" for r in labels if (n := sum(1 for f in info if f.rule == r))]
+        w(f"Info: {', '.join(parts)}; use --verbose or --json to list them.\n\n")
 
     if result.diff and result.diff.previous_scan is not None:
         df = result.diff
@@ -86,6 +98,8 @@ def print_summary(result: ScanResult, stream: TextIO = sys.stdout, verbose: bool
     c = result.counts
     verdict = "COMPROMISE INDICATORS FOUND" if result.has_critical else "No known-malicious packages or IOCs found"
     w(f"\n{verdict}: {c['critical']} critical, {c['high']} high, {c['info']} info\n")
+    if not result.has_critical:
+        w(f"{CLEAN_MEANS} Run `sweep checks` for what each check cannot see.\n")
 
 
 def print_findings(findings: list[Finding], stream: TextIO = sys.stdout, verbose: bool = False,
@@ -137,6 +151,7 @@ def to_json(result: ScanResult, include_inventory: bool = False) -> dict:
         "findings": [f.to_dict() for f in result.findings],
         "new_critical": [f.fingerprint for f in result.new_critical],
         "warnings": [w.to_dict() for w in result.warnings.items],
+        "coverage": result.coverage,
     }
     if result.diff and result.diff.previous_scan is not None:
         out["changes"] = {
@@ -161,6 +176,7 @@ _RULES = {
     "pth-exec": ".pth file executes code at interpreter start",
     "agent-config-exec": "AI agent config runs a download-and-execute style command",
     "npm-install-hook": "npm install script",
+    "hook-changed": "Automatic command added or changed since the previous scan",
     "vulnerable-package": "Package version with known vulnerabilities",
     "network-threat": "Process contacted a threat-listed domain or IP",
     "network-cloud-metadata": "Process queried the cloud metadata endpoint",
@@ -185,6 +201,15 @@ def _sarif_location(f: Finding) -> dict:
     if line:
         phys["region"] = {"startLine": line}
     return {"physicalLocation": phys}
+
+
+def _sarif_rule(rule: str) -> dict:
+    out: dict = {"id": rule, "shortDescription": {"text": _RULES.get(rule, rule)}}
+    check = BY_RULE.get(rule)
+    if check:  # what the check does and cannot see travels with the result
+        out["fullDescription"] = {"text": check.what}
+        out["help"] = {"text": "Limits: " + " ".join(check.limits)}
+    return out
 
 
 def to_sarif(result: ScanResult) -> dict:
@@ -213,7 +238,7 @@ def sarif_for(findings: list[Finding]) -> dict:
                 "name": "supply-chain-sweep",
                 "version": __version__,
                 "informationUri": "https://github.com/md-experiments/supply-chain-sweep",
-                "rules": [{"id": r, "shortDescription": {"text": _RULES.get(r, r)}} for r in rules_used],
+                "rules": [_sarif_rule(r) for r in rules_used],
             }},
             "results": results,
         }],

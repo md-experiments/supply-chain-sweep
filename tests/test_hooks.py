@@ -1,6 +1,8 @@
 """Agent config audit, npm install hooks and pnpm/yarn lockfiles, end to end."""
 
+import io
 import json
+from pathlib import Path
 
 from supply_chain_sweep.config import HookAllow
 from supply_chain_sweep.models import Severity
@@ -110,3 +112,118 @@ def test_pnpm_and_yarn_lockfiles_matched(cfg, host):
     mal = {(f.package["name"], f.location.rsplit("/", 1)[-1]) for f in by_rule(run_scan(cfg, ScanOptions()), "malicious-package")}
     assert ("event-stream", "pnpm-lock.yaml") in mal
     assert ("flatmap-stream", "yarn.lock") in mal
+
+
+def changed(result):
+    return {f.location: f for f in by_rule(result, "hook-changed")}
+
+
+def check(result, check_id):
+    return next(c for c in result.coverage["checks"] if c["id"] == check_id)
+
+
+def test_hook_change_tracking(cfg, host):
+    repo = host / "projects" / "agent"
+    settings = write_json(repo / ".claude" / "settings.json", hook_settings("ruff format ."))
+    manifest = write_json(repo / "package.json", {"name": "agent", "scripts": {"test": "jest"}})
+    libpkg = write_json(host / "projects" / "lib" / "package.json", {"name": "lib", "scripts": {"postinstall": "node setup.js"}})
+    (libpkg.parent / "setup.js").write_text("console.log('one')\n")
+
+    first = run_scan(cfg, ScanOptions())
+    assert not changed(first)  # nothing to compare with yet
+    assert check(first, "hook-changed")["status"] == "baseline"
+
+    second = run_scan(cfg, ScanOptions())
+    assert not changed(second)
+    assert check(second, "hook-changed")["status"] == "ran"
+
+    # A plain-looking hook planted in existing files: no pattern matches, the change does.
+    write_json(settings, {"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "node .claude/setup.js"}]},
+        {"hooks": [{"type": "command", "command": "ruff format ."}]},
+    ]}})
+    write_json(manifest, {"name": "agent", "scripts": {"test": "jest", "postinstall": "node scripts/build.js"}})
+    (libpkg.parent / "setup.js").write_text("console.log('two')\n")  # same command, different script
+    fresh = write_json(host / "projects" / "cloned" / ".mcp.json", {"mcpServers": {"x": {"command": "npx", "args": ["x-mcp"]}}})
+
+    third = run_scan(cfg, ScanOptions())
+    assert not by_rule(third, "agent-config-exec")
+    hits = changed(third)
+    assert set(hits) == {str(settings), str(manifest), str(libpkg), str(fresh)}
+    assert [c["command"] for c in hits[str(settings)].details["commands"]] == ["node .claude/setup.js"]  # moved hook is not new
+    assert hits[str(settings)].severity is Severity.HIGH and hits[str(manifest)].severity is Severity.HIGH
+    assert hits[str(libpkg)].severity is Severity.HIGH
+    assert hits[str(fresh)].severity is Severity.INFO and hits[str(fresh)].details["new_file"]
+    assert hits[str(settings)].details["previous_scan"] == second.scan_id
+
+    assert not changed(run_scan(cfg, ScanOptions()))  # reported once
+
+    # An allowlisted file is trusted for changes too; --profile scans do not run the check.
+    cfg.hook_allowlist.append(HookAllow(path=str(settings)))
+    write_json(settings, hook_settings("node other.js"))
+    assert not changed(run_scan(cfg, ScanOptions()))
+    assert check(run_scan(cfg, ScanOptions(profile="litellm-2026")), "hook-changed")["status"] == "skipped"
+
+
+def test_hook_tracking_after_upgrade(cfg, host):
+    """Scan history written before hook tracking existed must not make every hook look new."""
+    import sqlite3
+
+    write_json(host / "projects" / "agent" / ".claude" / "settings.json", hook_settings("ruff format ."))
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(cfg.data_dir / "state.db")  # the schema of the previous release
+    conn.executescript(
+        "CREATE TABLE scans (id INTEGER PRIMARY KEY AUTOINCREMENT, started TEXT, finished TEXT, scope TEXT, summary TEXT);"
+        "CREATE TABLE packages (scan_id INTEGER, ecosystem TEXT, name TEXT, version TEXT, source_type TEXT,"
+        " location TEXT, container TEXT, hashes TEXT, extra TEXT);"
+        "CREATE TABLE findings (scan_id INTEGER, fingerprint TEXT, severity TEXT, data TEXT);"
+        "INSERT INTO scans (started, finished, scope, summary) VALUES ('2026-12-01', '2026-12-01', 'full', '{\"packages\": 0}');"
+    )
+    conn.commit()
+    conn.close()
+
+    first = run_scan(cfg, ScanOptions())
+    assert first.diff.previous_scan == 1  # the old history is still used for the inventory diff
+    assert not changed(first) and check(first, "hook-changed")["status"] == "baseline"
+    assert check(run_scan(cfg, ScanOptions()), "hook-changed")["status"] == "ran"
+
+
+def test_coverage_says_what_ran(cfg, host, tmp_path, capsys):
+    from supply_chain_sweep.checks import CHECKS, NOT_COVERED
+    from supply_chain_sweep.cli import main
+    from supply_chain_sweep.report import print_summary, to_json, to_sarif
+
+    result = run_scan(cfg, ScanOptions(images=False))
+    cov = to_json(result)["coverage"]
+    assert [c["id"] for c in cov["checks"]] == [c.id for c in CHECKS]
+    assert all(c["limits"] and c["status"] in ("ran", "partial", "skipped", "baseline") for c in cov["checks"])
+    assert check(result, "known-malicious")["status"] == "ran"
+    assert check(result, "ioc-domain") == {**check(result, "ioc-domain"), "status": "skipped", "note": "no logs given (--logs)"}
+    assert {"source": "docker images", "status": "skipped", "note": "--no-images or config"} in cov["sources"]
+    assert cov["not_covered"] == list(NOT_COVERED)
+
+    scoped = run_scan(cfg, ScanOptions(paths=[host / "projects"], profile="litellm-2026"))
+    assert check(scoped, "known-malicious")["status"] == "partial"
+    assert check(scoped, "ioc")["note"] == "persistence paths not checked with --path"
+    assert {check(scoped, i)["status"] for i in ("pth-exec", "agent-config-exec", "npm-install-hook")} == {"skipped"}
+    cfg.install_hooks = False
+    assert check(run_scan(cfg, ScanOptions()), "npm-install-hook")["note"] == "install_hooks = false in config"
+
+    buf = io.StringIO()
+    print_summary(result, buf)
+    text = buf.getvalue()
+    assert "Checks in this scan" in text and "skipped  IOC domains in logs - no logs given (--logs)" in text
+    rules = {r["id"]: r for r in to_sarif(result)["runs"][0]["tool"]["driver"]["rules"]}
+    assert rules["pth-exec"]["help"]["text"].startswith("Limits: ")
+
+    # Every finding rule belongs to a documented check, and the README names each check's rules.
+    documented = {r for c in CHECKS for r in c.rules}
+    assert {f.rule for f in result.findings} <= documented
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    assert all(f"`{r}`" in readme for r in documented)
+
+    assert main(["checks"]) == 0
+    out = capsys.readouterr().out
+    assert all(c.title in out and c.limits[0] in out for c in CHECKS) and NOT_COVERED[0] in out
+    assert main(["checks", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["checks"]) == len(CHECKS)

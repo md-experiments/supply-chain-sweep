@@ -19,7 +19,7 @@ PROJECT_HOOKS = (*INSTALL_HOOKS, "prepare")
 
 @dataclass
 class Manifest:
-    """A project's own package.json (outside node_modules) that runs scripts at install."""
+    """A project's own package.json (outside node_modules) and the scripts it runs at install."""
 
     path: Path
     name: str
@@ -40,10 +40,8 @@ def scan_manifest(path: Path, ctx: Context) -> Manifest | None:
         return None
     if not isinstance(meta, dict):
         return None
-    hooks = _hooks(meta, PROJECT_HOOKS)
-    if not hooks:
-        return None
-    return Manifest(path, str(meta.get("name") or path.parent.name), str(meta.get("version") or ""), hooks)
+    return Manifest(path, str(meta.get("name") or path.parent.name), str(meta.get("version") or ""),
+                    _hooks(meta, PROJECT_HOOKS))
 
 
 def _integrity_map(node_modules: Path, ctx: Context) -> dict[str, list[str]]:

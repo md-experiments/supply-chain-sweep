@@ -33,6 +33,7 @@ sweep --path ~/work/agent          # scan only one path
 sweep --profile litellm-2026       # check only one threat profile
 sweep --logs /var/log/dnsmasq.log  # also search logs for IOC domains
 sweep profiles                     # list loaded IOC profiles
+sweep checks                       # what each check does and what it cannot see
 sweep history                      # previous scans
 sweep schedule --install           # daily cron entry with --notify (launchd plist on macOS)
 ```
@@ -68,6 +69,8 @@ When run as root it also covers every home under `/home` and `/Users`.
 | high | `pth-exec` | a `.pth` file in site-packages runs code at interpreter start and is not allowlisted |
 | high | `agent-config-exec` | an agent hook, helper or MCP server command downloads and runs code, decodes and runs it, or opens a reverse shell (e.g. `curl ... \| bash` in a `SessionStart` hook) |
 | high | `npm-install-hook` | an npm install script, or the script file it runs, does the same, dumps the environment, or is obfuscated |
+| high | `hook-changed` | an agent hook, MCP server command or project install script was added or edited since the previous scan, in a file that already existed then |
+| info | `hook-changed` | a new file (fresh clone, new project) that carries such commands |
 | info | `npm-install-hook` | a project's own `package.json` runs scripts on `npm install` (inventory; nothing suspicious matched) |
 | info | `vulnerable-package` | ordinary known vulnerabilities (aliases collapsed) |
 
@@ -79,6 +82,60 @@ reviewed file with `[[hook_allowlist]]`.
 Each finding has its location and a recommended action. Critical findings that were not
 in the previous scan of the same scope trigger `--alert-cmd` (findings as JSON on stdin)
 and/or `--notify`.
+
+## What a clean result means, and what it does not
+
+A clean result means nothing on this host matched published threat data or the patterns
+the heuristics look for. It is not proof that the host is safe. Every scan says which
+checks ran: the summary prints a "Checks in this scan" block, the JSON report has a
+`coverage` section (status, reason and limits per check, plus the sources that were
+skipped), and SARIF rules carry the limits as help text. `sweep checks` prints the full
+list below at any time.
+
+**Known-threat checks** (`malicious-package`, `ioc-hash`, `ioc-file`, `ioc-persistence`,
+`ioc-domain`, `vulnerable-package`) only find what someone has already reported.
+
+- A new attack is invisible until an OSV advisory or a profile exists, usually hours to
+  days later. Re-scan after `sweep update`; caches and lockfiles keep the evidence.
+- PyPI, conda and npm only. Go modules, Packagist, crates, binaries from release pages
+  and dependencies resolved straight from Git are not checked.
+- Persistence paths are checked on full scans only (not with `--path`). Logs are
+  searched only when you pass them.
+
+**Heuristic checks** (`pth-exec`, `agent-config-exec`, `npm-install-hook`) read command
+text for download-and-run, decode-and-run, environment-dump and reverse-shell patterns.
+
+- A harmful script in plain code that avoids those patterns is not flagged. For agent
+  hooks the script a command runs is not read at all; for npm hooks only the one script
+  file named in the command is.
+- MCP servers started with `npx` or `uvx` are not vetted; the package they fetch is
+  checked only once it is installed or cached here.
+- Your own command that downloads and then runs something is flagged too. Accept it
+  with `[[hook_allowlist]]`.
+- These checks do not run with `--profile`.
+
+**Change check** (`hook-changed`) is the backstop for the heuristics: it does not judge
+a command, it reports that one appeared. The scanner remembers every agent hook, MCP
+server command and project install script (including the hash of the script file an
+install hook runs) and compares them with the previous scan of the same scope.
+
+- The first scan only records a baseline. This includes the first scan after upgrading
+  from a version without this check: existing scan history is kept and existing hooks
+  are not reported as new.
+- A change is reported once. Something added and removed between two scans is never
+  seen, so schedule scans (`sweep schedule`) rather than running them now and then.
+- A brand-new file is info, not high, because every fresh clone would otherwise alert.
+  A cloned repository that already carries a harmful hook is caught only by the
+  heuristics.
+- Dependencies' install scripts are not tracked here; new and changed packages are in
+  the inventory changes of each scan.
+- Scans with different `--path` sets keep separate baselines. `--no-save` scans do not
+  update the baseline.
+
+**Not looked at by any check:** CI workflow files and what CI runs did; git history;
+standalone binaries and tools installed outside pip, conda and npm; editor and browser
+extensions; tokens on disk and whether they were used elsewhere; running processes and
+network traffic (that is `sweep monitor`).
 
 ## Configuration
 
@@ -152,6 +209,8 @@ domains) are used automatically.
 | FR-5 | `collectors/npm.py`, npm cache in `collectors/caches.py` |
 | FR-6 | `collectors/lockfiles.py` |
 | (post-v1) agent config audit | `collectors/agentconfig.py`, `heuristics.py`, `Matcher.match_agent_configs` |
+| (post-v1) change tracking | `matching.tracked_files`, `Matcher.match_hook_changes`, `state.previous_hooks` |
+| (post-v1) coverage and limits | `checks.py` (one catalogue for `sweep checks`, the summary, JSON and SARIF) |
 | (post-v1) npm install scripts | `collectors/npm.py`, `heuristics.py`, `Matcher.match_install_hooks` |
 | FR-7 | `--root`, `--only-roots`, `--exclude`, `config.toml` |
 | FR-8, FR-9, FR-10 | `models.Package`, `state.py` (SQLite inventory, diff vs previous scan) |
