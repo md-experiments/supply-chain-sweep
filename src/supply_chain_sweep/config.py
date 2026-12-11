@@ -60,6 +60,15 @@ class PthAllow:
 
 
 @dataclass
+class HookAllow:
+    """Accepts a reviewed agent config or package.json for the hook heuristics."""
+
+    path: str  # fnmatch pattern against the full file path
+    sha256: str = ""  # optional: exact content hash, so any later edit is flagged again
+    contains: str = ""  # optional: required substring of the content
+
+
+@dataclass
 class MonitorConfig:
     """`[monitor]` section of config.toml."""
 
@@ -94,6 +103,9 @@ class Config:
     lockfiles: bool = True
     hash_archives: bool = True
     pth_allowlist: list[PthAllow] = field(default_factory=list)
+    hook_allowlist: list[HookAllow] = field(default_factory=list)
+    agent_configs: bool = True
+    install_hooks: bool = True
     logs: list[Path] = field(default_factory=list)
     alert_command: str = ""
     max_depth: int = 12
@@ -123,7 +135,7 @@ def load_config(path: Path | None = None) -> Config:
     cfg.exclude += _paths(scan.get("exclude"))
     cfg.profile_dirs += _paths(scan.get("profile_dirs"))
     cfg.logs += _paths(scan.get("logs"))
-    for key in ("docker", "caches", "lockfiles", "hash_archives"):
+    for key in ("docker", "caches", "lockfiles", "hash_archives", "agent_configs", "install_hooks"):
         if key in scan:
             setattr(cfg, key, bool(scan[key]))
     if "max_depth" in scan:
@@ -133,6 +145,10 @@ def load_config(path: Path | None = None) -> Config:
     for entry in raw.get("pth_allowlist", []):
         cfg.pth_allowlist.append(
             PthAllow(entry["name"], entry.get("sha256", ""), entry.get("contains", ""))
+        )
+    for entry in raw.get("hook_allowlist", []):
+        cfg.hook_allowlist.append(
+            HookAllow(os.path.expanduser(entry["path"]), entry.get("sha256", ""), entry.get("contains", ""))
         )
     cfg.alert_command = raw.get("alert", {}).get("command", "")
     mon = raw.get("monitor", {})

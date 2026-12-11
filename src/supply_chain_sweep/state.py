@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS findings (
     scan_id INTEGER, fingerprint TEXT, severity TEXT, data TEXT
 );
 CREATE INDEX IF NOT EXISTS findings_scan ON findings (scan_id);
+CREATE TABLE IF NOT EXISTS tracked_hooks (
+    scan_id INTEGER, path TEXT, label TEXT, digest TEXT
+);
+CREATE INDEX IF NOT EXISTS tracked_hooks_scan ON tracked_hooks (scan_id);
 CREATE TABLE IF NOT EXISTS hash_cache (
     path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, digest TEXT
 );
@@ -103,6 +107,24 @@ class State:
             return set()
         return {r[0] for r in self.conn.execute("SELECT fingerprint FROM findings WHERE scan_id = ?", (scan,))}
 
+    def previous_hooks(self, scope: str) -> tuple[int | None, dict[str, set[str]] | None]:
+        """Automatic commands remembered by the previous scan: {file: {command digest}}.
+
+        The baseline is None when there is no previous scan or it predates hook tracking
+        (history written by an older version), so that upgrade does not report every
+        existing hook as new.
+        """
+        scan = self.last_scan_id(scope)
+        if scan is None:
+            return None, None
+        summary = json.loads(self.conn.execute("SELECT summary FROM scans WHERE id = ?", (scan,)).fetchone()[0] or "{}")
+        if not summary.get("hooks_tracked"):
+            return scan, None
+        files: dict[str, set[str]] = {}
+        for path, digest in self.conn.execute("SELECT path, digest FROM tracked_hooks WHERE scan_id = ?", (scan,)):
+            files.setdefault(path, set()).update([digest] if digest else [])
+        return scan, files
+
     def inventory(self, scan_id: int) -> list[dict]:
         rows = self.conn.execute(
             "SELECT ecosystem, name, version, source_type, location, container, hashes, extra FROM packages "
@@ -135,7 +157,9 @@ class State:
                    for key in sorted(before) if key not in after]
         return Diff(added, changed, removed, prev)
 
-    def save_scan(self, scope: str, started: str, packages: list[Package], findings: list[Finding], summary: dict) -> int:
+    def save_scan(self, scope: str, started: str, packages: list[Package], findings: list[Finding], summary: dict,
+                  hooks: list[tuple[str, str, str]] | None = None) -> int:
+        """`hooks` is (file, label, command digest); a file without commands has one row with empty values."""
         cur = self.conn.cursor()
         cur.execute("INSERT INTO scans (started, scope) VALUES (?, ?)", (started, scope))
         scan_id = cur.lastrowid
@@ -151,6 +175,9 @@ class State:
             "INSERT INTO findings VALUES (?,?,?,?)",
             [(scan_id, f.fingerprint, f.severity.value, json.dumps(f.to_dict(), sort_keys=True)) for f in findings],
         )
+        if hooks is not None:
+            summary = {**summary, "hooks_tracked": True}
+            cur.executemany("INSERT INTO tracked_hooks VALUES (?,?,?,?)", [(scan_id, *h) for h in hooks])
         now = datetime.now(UTC).isoformat(timespec="seconds")
         cur.execute("UPDATE scans SET finished = ?, summary = ? WHERE id = ?", (now, json.dumps(summary), scan_id))
         self._prune(cur)
@@ -160,7 +187,7 @@ class State:
     def _prune(self, cur: sqlite3.Cursor) -> None:
         old = [r[0] for r in cur.execute("SELECT id FROM scans ORDER BY id DESC LIMIT -1 OFFSET ?", (KEEP_SCANS,))]
         for scan_id in old:
-            for table in ("packages", "findings"):
+            for table in ("packages", "findings", "tracked_hooks"):
                 cur.execute(f"DELETE FROM {table} WHERE scan_id = ?", (scan_id,))
             cur.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
         stale = [r[0] for r in cur.execute("SELECT path FROM hash_cache") if not os.path.exists(r[0])]

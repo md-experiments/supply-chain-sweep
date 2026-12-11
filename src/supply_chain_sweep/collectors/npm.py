@@ -3,11 +3,45 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..models import Ecosystem, Package, SourceType
 from ..util import is_dir, normalize_digest, read_text, safe_scandir
 from . import Context
+
+
+# Lifecycle scripts npm runs when a package is installed as a dependency ...
+INSTALL_HOOKS = ("preinstall", "install", "postinstall")
+# ... and when `npm install` runs in the project itself.
+PROJECT_HOOKS = (*INSTALL_HOOKS, "prepare")
+
+
+@dataclass
+class Manifest:
+    """A project's own package.json (outside node_modules) and the scripts it runs at install."""
+
+    path: Path
+    name: str
+    version: str
+    scripts: dict[str, str] = field(default_factory=dict)
+
+
+def _hooks(meta: dict, names: tuple[str, ...]) -> dict[str, str]:
+    scripts = meta.get("scripts") if isinstance(meta.get("scripts"), dict) else {}
+    return {k: scripts[k] for k in names if isinstance(scripts.get(k), str) and scripts[k].strip()}
+
+
+def scan_manifest(path: Path, ctx: Context) -> Manifest | None:
+    text = read_text(path, ctx.warnings)
+    try:
+        meta = json.loads(text) if text else {}
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    return Manifest(path, str(meta.get("name") or path.parent.name), str(meta.get("version") or ""),
+                    _hooks(meta, PROJECT_HOOKS))
 
 
 def _integrity_map(node_modules: Path, ctx: Context) -> dict[str, list[str]]:
@@ -49,8 +83,7 @@ def scan_node_modules(node_modules: Path, ctx: Context) -> list[Package]:
                 ctx.warnings.add(manifest, "invalid JSON")
                 meta = {}
             if isinstance(meta, dict) and meta.get("name") and meta.get("version"):
-                scripts = meta.get("scripts") if isinstance(meta.get("scripts"), dict) else {}
-                hooks = sorted(k for k in scripts if k in ("preinstall", "install", "postinstall"))
+                hooks = _hooks(meta, INSTALL_HOOKS)
                 out.append(
                     Package(
                         ecosystem=Ecosystem.NPM,
@@ -60,7 +93,8 @@ def scan_node_modules(node_modules: Path, ctx: Context) -> list[Package]:
                         location=str(pkg_dir),
                         container=container,
                         hashes=integrity.get(str(pkg_dir.resolve()), []),
-                        extra={"install_scripts": ",".join(hooks)} if hooks else {},
+                        extra={"install_scripts": ",".join(sorted(hooks))} if hooks else {},
+                        scripts=hooks,
                     )
                 )
         nested = pkg_dir / "node_modules"

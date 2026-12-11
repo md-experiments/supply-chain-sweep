@@ -33,6 +33,7 @@ sweep --path ~/work/agent          # scan only one path
 sweep --profile litellm-2026       # check only one threat profile
 sweep --logs /var/log/dnsmasq.log  # also search logs for IOC domains
 sweep profiles                     # list loaded IOC profiles
+sweep checks                       # what each check does and what it cannot see
 sweep history                      # previous scans
 sweep schedule --install           # daily cron entry with --notify (launchd plist on macOS)
 ```
@@ -47,7 +48,9 @@ Exit codes: `0` no critical findings, `1` at least one critical finding, `2` err
 | Conda | `conda-meta/*.json` in every env, `pkgs/` caches, `~/.conda/environments.txt`, `.condarc` |
 | Caches | pip (`wheels/`, `http-v2/`), uv (`archive-v*`), npm `_cacache`, conda `pkgs/` |
 | npm | every `node_modules` tree, nested and pnpm layouts, `.package-lock.json` integrity |
-| Lockfiles | `requirements*.txt`, `uv.lock`, `poetry.lock`, `package-lock.json` |
+| Lockfiles | `requirements*.txt`, `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml` (v5 to v9), `yarn.lock` (classic and Berry) |
+| npm install scripts | `preinstall` / `install` / `postinstall` of every installed package, plus `prepare` in each project's own `package.json`, and the local script files they run |
+| AI agent configs | `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, `.cursor/hooks.json`: hooks, helper commands and MCP server commands |
 | Docker | all local images (`docker image ls --all`), inspected with a Syft SBOM, never run |
 
 Default roots are your home directory plus `/opt`, `/usr/lib`, `/usr/lib64`, `/usr/local`
@@ -64,11 +67,75 @@ When run as root it also covers every home under `/home` and `/Users`.
 | critical | `ioc-persistence` | a persistence path or dropped file exists (e.g. `~/.config/sysmon/sysmon.py`) |
 | critical | `ioc-domain` | a supplied log mentions an IOC domain |
 | high | `pth-exec` | a `.pth` file in site-packages runs code at interpreter start and is not allowlisted |
+| high | `agent-config-exec` | an agent hook, helper or MCP server command downloads and runs code, decodes and runs it, or opens a reverse shell (e.g. `curl ... \| bash` in a `SessionStart` hook) |
+| high | `npm-install-hook` | an npm install script, or the script file it runs, does the same, dumps the environment, or is obfuscated |
+| high | `hook-changed` | an agent hook, MCP server command or project install script was added or edited since the previous scan, in a file that already existed then |
+| info | `hook-changed` | a new file (fresh clone, new project) that carries such commands |
+| info | `npm-install-hook` | a project's own `package.json` runs scripts on `npm install` (inventory; nothing suspicious matched) |
 | info | `vulnerable-package` | ordinary known vulnerabilities (aliases collapsed) |
+
+The two hook rules are heuristics, like `pth-exec`: they read the command text and never
+run it. A plain download (a webhook ping) or a plain `npx` MCP server is not flagged; a
+command that downloads and then runs something is, even when it is yours. Accept a
+reviewed file with `[[hook_allowlist]]`.
 
 Each finding has its location and a recommended action. Critical findings that were not
 in the previous scan of the same scope trigger `--alert-cmd` (findings as JSON on stdin)
 and/or `--notify`.
+
+## What a clean result means, and what it does not
+
+A clean result means nothing on this host matched published threat data or the patterns
+the heuristics look for. It is not proof that the host is safe. Every scan says which
+checks ran: the summary prints a "Checks in this scan" block, the JSON report has a
+`coverage` section (status, reason and limits per check, plus the sources that were
+skipped), and SARIF rules carry the limits as help text. `sweep checks` prints the full
+list below at any time.
+
+**Known-threat checks** (`malicious-package`, `ioc-hash`, `ioc-file`, `ioc-persistence`,
+`ioc-domain`, `vulnerable-package`) only find what someone has already reported.
+
+- A new attack is invisible until an OSV advisory or a profile exists, usually hours to
+  days later. Re-scan after `sweep update`; caches and lockfiles keep the evidence.
+- PyPI, conda and npm only. Go modules, Packagist, crates, binaries from release pages
+  and dependencies resolved straight from Git are not checked.
+- Persistence paths are checked on full scans only (not with `--path`). Logs are
+  searched only when you pass them.
+
+**Heuristic checks** (`pth-exec`, `agent-config-exec`, `npm-install-hook`) read command
+text for download-and-run, decode-and-run, environment-dump and reverse-shell patterns.
+
+- A harmful script in plain code that avoids those patterns is not flagged. For agent
+  hooks the script a command runs is not read at all; for npm hooks only the one script
+  file named in the command is.
+- MCP servers started with `npx` or `uvx` are not vetted; the package they fetch is
+  checked only once it is installed or cached here.
+- Your own command that downloads and then runs something is flagged too. Accept it
+  with `[[hook_allowlist]]`.
+- These checks do not run with `--profile`.
+
+**Change check** (`hook-changed`) is the backstop for the heuristics: it does not judge
+a command, it reports that one appeared. The scanner remembers every agent hook, MCP
+server command and project install script (including the hash of the script file an
+install hook runs) and compares them with the previous scan of the same scope.
+
+- The first scan only records a baseline. This includes the first scan after upgrading
+  from a version without this check: existing scan history is kept and existing hooks
+  are not reported as new.
+- A change is reported once. Something added and removed between two scans is never
+  seen, so schedule scans (`sweep schedule`) rather than running them now and then.
+- A brand-new file is info, not high, because every fresh clone would otherwise alert.
+  A cloned repository that already carries a harmful hook is caught only by the
+  heuristics.
+- Dependencies' install scripts are not tracked here; new and changed packages are in
+  the inventory changes of each scan.
+- Scans with different `--path` sets keep separate baselines. `--no-save` scans do not
+  update the baseline.
+
+**Not looked at by any check:** CI workflow files and what CI runs did; git history;
+standalone binaries and tools installed outside pip, conda and npm; editor and browser
+extensions; tokens on disk and whether they were used elsewhere; running processes and
+network traffic (that is `sweep monitor`).
 
 ## Configuration
 
@@ -85,6 +152,8 @@ docker = true
 caches = true
 lockfiles = true
 hash_archives = true               # sha256 of cached wheels/tarballs (cached between runs)
+agent_configs = true               # audit AI agent hooks and MCP server commands
+install_hooks = true               # audit npm install scripts
 
 [intel]
 feeds = ["PyPI", "npm"]
@@ -93,6 +162,11 @@ feeds = ["PyPI", "npm"]
 name = "my-company-hook.pth"       # fnmatch pattern
 sha256 = "..."                     # optional: pin the exact content
 contains = "import corp_bootstrap" # optional
+
+[[hook_allowlist]]                 # a reviewed agent config or package.json
+path = "~/work/app/.claude/settings.json"   # fnmatch pattern against the full path
+sha256 = "..."                     # optional: pin the content, so any edit is flagged again
+contains = "setup-dev.sh"          # optional
 
 [alert]
 command = "/usr/local/bin/page-oncall"
@@ -134,6 +208,10 @@ domains) are used automatically.
 | FR-4, NFR-2 | `collectors/docker.py` (Syft SBOM, images never run) |
 | FR-5 | `collectors/npm.py`, npm cache in `collectors/caches.py` |
 | FR-6 | `collectors/lockfiles.py` |
+| (post-v1) agent config audit | `collectors/agentconfig.py`, `heuristics.py`, `Matcher.match_agent_configs` |
+| (post-v1) change tracking | `matching.tracked_files`, `Matcher.match_hook_changes`, `state.previous_hooks` |
+| (post-v1) coverage and limits | `checks.py` (one catalogue for `sweep checks`, the summary, JSON and SARIF) |
+| (post-v1) npm install scripts | `collectors/npm.py`, `heuristics.py`, `Matcher.match_install_hooks` |
 | FR-7 | `--root`, `--only-roots`, `--exclude`, `config.toml` |
 | FR-8, FR-9, FR-10 | `models.Package`, `state.py` (SQLite inventory, diff vs previous scan) |
 | FR-11, FR-12, FR-13, NFR-4, NFR-5 | `intel/osv.py`: local mirror of OSV exports, incremental refresh on each online run, `sweep update` on demand, offline scans |
